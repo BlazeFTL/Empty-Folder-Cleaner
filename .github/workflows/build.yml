@@ -1,15 +1,64 @@
 name: Build APK
+
 on:
   push:
     branches:
       - main
+  workflow_dispatch:
+    inputs:
+      release:
+        description: Create GitHub release
+        type: boolean
+        default: false
+      bump_version:
+        description: Bump version (1.0.9 -> 1.1.0)
+        type: boolean
+        default: false
+      optimize:
+        description: Optimize size (R8, resource shrinking, PNG crunch, locale filter)
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   build:
     runs-on: ubuntu-latest
+    env:
+      RELEASE: ${{ inputs.release == true }}
+      BUMP: ${{ inputs.bump_version == true }}
+      OPTIMIZE: ${{ inputs.optimize == true }}
     steps:
       - name: Checkout source
         uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve version
+        run: |
+          set -euo pipefail
+          NAME=$(grep '^VERSION_NAME=' version.properties | cut -d= -f2 | tr -d '\r')
+          CODE=$(grep '^VERSION_CODE=' version.properties | cut -d= -f2 | tr -d '\r')
+          if [ "$BUMP" = "true" ]; then
+            IFS=. read -r MA MI PA <<< "$NAME"
+            PA=$((PA + 1))
+            if [ "$PA" -gt 9 ]; then PA=0; MI=$((MI + 1)); fi
+            if [ "$MI" -gt 9 ]; then MI=0; MA=$((MA + 1)); fi
+            NAME="$MA.$MI.$PA"
+            CODE=$((CODE + 1))
+            printf 'VERSION_NAME=%s\nVERSION_CODE=%s\n' "$NAME" "$CODE" > version.properties
+          fi
+          if [ "$RELEASE" = "true" ] && git rev-parse -q --verify "refs/tags/v$NAME" > /dev/null; then
+            echo "::error::Tag v$NAME already exists. Enable 'Bump version' to release a new one."
+            exit 1
+          fi
+          echo "VERSION_NAME=$NAME" >> "$GITHUB_ENV"
+          echo "Version: $NAME ($CODE)"
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -27,14 +76,50 @@ jobs:
         with:
           gradle-version: 9.3.1
 
-      - name: Build Debug APK
-        run: gradle assembleDebug --stacktrace
+      - name: Build APK
+        run: gradle assembleRelease -Poptimize=$OPTIMIZE --stacktrace
 
       - name: Rename APK
-        run: cp app/build/outputs/apk/debug/app-debug.apk ${{ github.event.repository.name }}.apk
+        run: |
+          APK="${GITHUB_REPOSITORY#*/}-v${VERSION_NAME}.apk"
+          cp app/build/outputs/apk/release/app-release.apk "$APK"
+          echo "APK=$APK" >> "$GITHUB_ENV"
+          ls -lh "$APK"
 
       - name: Upload APK
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
-          name: ${{ github.event.repository.name }}
-          path: ${{ github.event.repository.name }}.apk
+          path: ${{ env.APK }}
+          archive: false
+          if-no-files-found: error
+
+      - name: Commit version bump
+        if: env.BUMP == 'true' && github.ref_type == 'branch'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add version.properties
+          git commit -m "chore: bump version to v$VERSION_NAME"
+          git pull --rebase origin "$GITHUB_REF_NAME"
+          git push origin "HEAD:$GITHUB_REF_NAME"
+
+      - name: Create release
+        if: env.RELEASE == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="v$VERSION_NAME"
+          PREV=$(git describe --tags --abbrev=0 --match 'v*' 2>/dev/null || true)
+          {
+            echo "## Changes"
+            echo
+            git log "${PREV:+$PREV..}HEAD" --no-merges --invert-grep --grep='^chore: bump version' --pretty='format:- %s (%h)' > commits.txt
+            if [ -s commits.txt ]; then cat commits.txt; else echo "- Rebuild, no code changes"; fi
+            echo
+            if [ -n "$PREV" ]; then
+              echo
+              echo "**Full changelog:** https://github.com/$GITHUB_REPOSITORY/compare/$PREV...$TAG"
+            fi
+          } > notes.md
+          gh release create "$TAG" "$APK" --target "$(git rev-parse HEAD)" --title "$TAG" --notes-file notes.md

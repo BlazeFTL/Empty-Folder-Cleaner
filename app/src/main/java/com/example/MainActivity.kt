@@ -58,6 +58,8 @@ import androidx.compose.ui.window.DialogProperties
 import androidx.core.content.ContextCompat
 import androidx.documentfile.provider.DocumentFile
 import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.ViewModel
 import android.app.Application
 import androidx.lifecycle.viewModelScope
@@ -66,6 +68,7 @@ import com.example.ui.theme.MyApplicationTheme
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 import java.io.File
+import java.util.Locale
 
 // ==========================================
 // Log Entry and Settings Data Structures
@@ -357,7 +360,7 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
     }
 
     private fun getEffectiveRootForScan(root: File, scanDirectDataMedia: Boolean): File {
-        if (!_rootAccessGranted.value) return root
+        if (!_rootAccessGranted.value || !scanDirectDataMedia) return root
         val path = root.absolutePath
         return when {
             path == "/storage/emulated/0" || path == "/storage/emulated/0/" || path == "/sdcard" || path == "/sdcard/" -> {
@@ -495,7 +498,11 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
                     )
                 }
 
+                if (!isActive) return@launch
                 val duration = System.currentTimeMillis() - startTime
+                if (stats.deletedFolders == 0) {
+                    addLog(LogEntry.Info(if (currentSettings.dryRun) "No empty folders found." else "No empty folders to delete."))
+                }
                 addLog(LogEntry.Info("Finished in ${duration}ms"))
 
                 _screenState.value = ScreenState.Finished(
@@ -506,7 +513,7 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
                 )
             } catch (e: Exception) {
                 addLog(LogEntry.Error("Critical scan error: ${e.localizedMessage}"))
-                _screenState.value = ScreenState.Idle
+                if (isActive) _screenState.value = ScreenState.Idle
             }
         }
     }
@@ -532,16 +539,22 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
         }
 
         val rootPathClean = root.absolutePath.trimEnd('/')
-        val rootPathEscaped = rootPathClean.replace("\"", "\\\"")
+        val rootPathEscaped = rootPathClean
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("$", "\\$")
+            .replace("`", "\\`")
         val script = """
+            exec 2>/dev/null
             root="$rootPathEscaped"
             cleanAndroid="$cleanAndroidFolder"
             delHidden="$deleteHidden"
             treatNoMedia="$treatNoMediaAsEmpty"
             treatEmptyFiles="$treatEmptyFilesAsEmpty"
             isDryRun="$dryRun"
+            dryList="|"
 
-            find "$rootPathEscaped" -mindepth 1 -depth -type d 2>/dev/null | while read -r d; do
+            find "${'$'}root" -mindepth 1 -depth -type d | while IFS= read -r d; do
                 [ -z "${'$'}d" ] && continue
                 clean_d="${'$'}{d%/}"
 
@@ -558,7 +571,7 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
 
                 if [ "${'$'}delHidden" = "false" ]; then
                     case "${'$'}clean_d" in
-                        */.*|*/.*/*) continue ;;
+                        */.*) continue ;;
                     esac
                 fi
 
@@ -567,46 +580,46 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
 
                 has_subdir=0
                 has_valid_file=0
-                useless_files=""
 
                 for f in "${'$'}clean_d"/.* "${'$'}clean_d"/*; do
                     [ -e "${'$'}f" ] || [ -L "${'$'}f" ] || continue
                     name="${'$'}{f##*/}"
                     [ "${'$'}name" = "." ] && continue
                     [ "${'$'}name" = ".." ] && continue
-                    [ "${'$'}name" = "*" ] && continue
-                    [ "${'$'}name" = ".*" ] && continue
 
                     if [ -d "${'$'}f" ]; then
+                        case "${'$'}dryList" in
+                            *"|${'$'}f|"*) continue ;;
+                        esac
                         has_subdir=1
                         break
-                    else
-                        is_useless=0
-                        if [ "${'$'}treatNoMedia" = "true" ] && [ "${'$'}name" = ".nomedia" ]; then
-                            is_useless=1
-                        elif [ "${'$'}delHidden" = "true" ] && case "${'$'}name" in .*) true;; *) false;; esac; then
-                            is_useless=1
-                        elif [ "${'$'}treatEmptyFiles" = "true" ] && [ ! -s "${'$'}f" ]; then
-                            is_useless=1
-                        fi
+                    fi
 
-                        if [ "${'$'}is_useless" = "1" ]; then
-                            useless_files="${'$'}useless_files \"${'$'}f\""
-                        else
-                            has_valid_file=1
-                            break
-                        fi
+                    is_useless=0
+                    if [ "${'$'}treatNoMedia" = "true" ] && [ "${'$'}name" = ".nomedia" ]; then
+                        is_useless=1
+                    elif [ "${'$'}delHidden" = "true" ] && [ "${'$'}name" != ".nomedia" ]; then
+                        case "${'$'}name" in
+                            .*) is_useless=1 ;;
+                        esac
+                    fi
+                    if [ "${'$'}is_useless" = "0" ] && [ "${'$'}treatEmptyFiles" = "true" ] && [ ! -s "${'$'}f" ]; then
+                        is_useless=1
+                    fi
+
+                    if [ "${'$'}is_useless" = "0" ]; then
+                        has_valid_file=1
+                        break
                     fi
                 done
 
                 if [ "${'$'}has_subdir" = "0" ] && [ "${'$'}has_valid_file" = "0" ]; then
                     if [ "${'$'}isDryRun" = "true" ]; then
+                        dryList="${'$'}dryList${'$'}clean_d|"
                         echo "DRY_RUN:${'$'}clean_d"
                     else
-                        if [ -n "${'$'}useless_files" ]; then
-                            eval rm -f ${'$'}useless_files 2>/dev/null
-                        fi
-                        if rmdir "${'$'}clean_d" 2>/dev/null || rm -rf "${'$'}clean_d" 2>/dev/null; then
+                        rm -f "${'$'}clean_d"/.[!.]* "${'$'}clean_d"/..?* "${'$'}clean_d"/*
+                        if rmdir "${'$'}clean_d"; then
                             echo "DELETED:${'$'}clean_d"
                         else
                             echo "FAILED:${'$'}clean_d"
@@ -724,8 +737,12 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
                     addLog(LogEntry.Error("Unable to acquire folder structure from selected URI."))
                 }
 
+                if (!isActive) return@launch
                 val duration = System.currentTimeMillis() - startTime
-                addLog(LogEntry.Info("Finished"))
+                if (stats.deletedFolders == 0) {
+                    addLog(LogEntry.Info(if (currentSettings.dryRun) "No empty folders found." else "No empty folders to delete."))
+                }
+                addLog(LogEntry.Info("Finished in ${duration}ms"))
 
                 _screenState.value = ScreenState.Finished(
                     totalScanned = stats.scannedFolders,
@@ -735,12 +752,23 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
                 )
             } catch (e: Exception) {
                 addLog(LogEntry.Error("Document scan error: ${e.localizedMessage}"))
-                _screenState.value = ScreenState.Idle
+                if (isActive) _screenState.value = ScreenState.Idle
             }
         }
     }
 
+    private fun isSymlink(file: File): Boolean {
+        return try {
+            val parent = file.parentFile ?: return false
+            val canon = File(parent.canonicalFile, file.name)
+            canon.canonicalFile != canon.absoluteFile
+        } catch (e: Exception) {
+            true
+        }
+    }
+
     // Recursive Deleter Engine for general files (Safe-skips operating system entries like /Android)
+    // Returns true when the directory was removed (or would be removed in preview mode).
     private fun cleanDirectoryRecursive(
         dir: File,
         deleteHidden: Boolean,
@@ -750,34 +778,36 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
         cleanAndroidFolder: Boolean,
         stats: MutableStats,
         onLog: (LogEntry) -> Unit,
-        isCancelled: () -> Boolean
-    ) {
-        if (isCancelled()) return
-        if (!dir.exists() || !dir.isDirectory) return
+        isCancelled: () -> Boolean,
+        isRoot: Boolean = true
+    ): Boolean {
+        if (isCancelled()) return false
+        if (!dir.exists() || !dir.isDirectory) return false
 
         val dirName = dir.name
         val isHiddenDir = dirName.startsWith(".")
 
         // Absolute security: Skip standard system metadata folders
         if (!cleanAndroidFolder && (dirName.equals("Android", ignoreCase = true) || dir.absolutePath.contains("/Android/data") || dir.absolutePath.contains("/Android/obb"))) {
-            return
+            return false
         }
 
         if (isHiddenDir && !deleteHidden) {
             onLog(LogEntry.ScanProgress("No-Touch (Hidden): $dirName"))
-            return
+            return false
         }
 
         stats.scannedFolders++
         onLog(LogEntry.ScanProgress(dir.absolutePath))
 
+        // Folders removed (or virtually removed in preview mode) below this one
+        val removedChildren = HashSet<String>()
         val children = dir.listFiles()
         if (children != null) {
-            // Traverse subdirectories bottom-up first
             for (child in children) {
-                if (isCancelled()) return
-                if (child.isDirectory) {
-                    cleanDirectoryRecursive(
+                if (isCancelled()) return false
+                if (child.isDirectory && !isSymlink(child)) {
+                    val removed = cleanDirectoryRecursive(
                         child,
                         deleteHidden,
                         treatNoMediaAsEmpty,
@@ -786,91 +816,77 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
                         cleanAndroidFolder,
                         stats,
                         onLog,
-                        isCancelled
+                        isCancelled,
+                        isRoot = false
                     )
+                    if (removed) removedChildren.add(child.absolutePath)
                 }
             }
         }
 
-        // Check folder contents again after cleaning nested directories
-        val remainingChildren = dir.listFiles()
-        if (remainingChildren == null) return
-        var isCurrentlyEmpty = remainingChildren.isEmpty()
+        // The selected storage root is never deleted
+        if (isRoot) return false
+
+        val remainingChildren = dir.listFiles() ?: return false
         val filesToDelete = mutableListOf<File>()
-
-        if (!isCurrentlyEmpty) {
-            var canEmpty = true
-            for (child in remainingChildren) {
-                if (child.isDirectory) {
-                    canEmpty = false
-                    break
-                } else {
-                    val fileName = child.name
-                    val isNoMedia = fileName.equals(".nomedia", ignoreCase = true)
-                    val isHiddenFile = fileName.startsWith(".")
-                    val isEmptyFile = child.length() == 0L
-
-                    val isUseless = (treatNoMediaAsEmpty && isNoMedia) ||
-                            (deleteHidden && isHiddenFile && !isNoMedia) ||
-                            (treatEmptyFilesAsEmpty && isEmptyFile)
-
-                    if (isUseless) {
-                        filesToDelete.add(child)
-                    } else {
-                        canEmpty = false
-                        break
-                    }
-                }
+        for (child in remainingChildren) {
+            if (child.isDirectory) {
+                if (child.absolutePath in removedChildren) continue
+                return false
             }
-            if (canEmpty) {
-                isCurrentlyEmpty = true
-            }
+            val fileName = child.name
+            val isNoMedia = fileName.equals(".nomedia", ignoreCase = true)
+            val isHiddenFile = fileName.startsWith(".")
+            val isEmptyFile = child.length() == 0L
+
+            val isUseless = (treatNoMediaAsEmpty && isNoMedia) ||
+                    (deleteHidden && isHiddenFile && !isNoMedia) ||
+                    (treatEmptyFilesAsEmpty && isEmptyFile)
+
+            if (isUseless) filesToDelete.add(child) else return false
         }
 
-        if (isCurrentlyEmpty) {
-            val path = dir.absolutePath
-            val cleanPath = path.replace("\\", "/").trimEnd('/')
-            val isSystemRoot = cleanPath.endsWith("/Android", ignoreCase = true) ||
-                    cleanPath.endsWith("/Android/data", ignoreCase = true) ||
-                    cleanPath.endsWith("/Android/obb", ignoreCase = true) ||
-                    cleanPath.endsWith("/Android/media", ignoreCase = true)
-            if (isSystemRoot) {
-                return
-            }
-            if (dryRun) {
-                stats.deletedFolders++
-                onLog(LogEntry.Success(path, path, isDryRun = true))
-            } else {
-                // Perform real deletions
-                var fileCleanupSuccess = true
-                for (file in filesToDelete) {
-                    if (!file.delete()) {
-                        fileCleanupSuccess = false
-                        onLog(LogEntry.Error("Unable to clean file inside: ${file.name}"))
-                    }
-                }
-                if (fileCleanupSuccess) {
-                    var deleted = dir.delete()
-                    if (!deleted && _rootAccessGranted.value) {
-                        try {
-                            val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "rmdir \"$path\" 2>/dev/null || rm -rf \"$path\" 2>/dev/null"))
-                            deleted = p.waitFor() == 0
-                        } catch (e: Exception) {
-                            deleted = false
-                        }
-                    }
-                    if (deleted) {
-                        stats.deletedFolders++
-                        onLog(LogEntry.Success("Removed: $path", path, isDryRun = false))
-                    } else {
-                        onLog(LogEntry.Error("Failed to remove empty directory: $path"))
-                    }
-                }
+        val path = dir.absolutePath
+        val cleanPath = path.replace("\\", "/").trimEnd('/')
+        val isSystemRoot = cleanPath.endsWith("/Android", ignoreCase = true) ||
+                cleanPath.endsWith("/Android/data", ignoreCase = true) ||
+                cleanPath.endsWith("/Android/obb", ignoreCase = true) ||
+                cleanPath.endsWith("/Android/media", ignoreCase = true)
+        if (isSystemRoot) return false
+
+        if (dryRun) {
+            stats.deletedFolders++
+            onLog(LogEntry.Success(path, path, isDryRun = true))
+            return true
+        }
+
+        for (file in filesToDelete) {
+            if (!file.delete()) {
+                onLog(LogEntry.Error("Unable to clean file inside: ${file.name}"))
+                return false
             }
         }
+        var deleted = dir.delete()
+        if (!deleted && _rootAccessGranted.value) {
+            try {
+                val quoted = "'" + path.replace("'", "'\\''") + "'"
+                val p = Runtime.getRuntime().exec(arrayOf("su", "-c", "rmdir $quoted"))
+                deleted = p.waitFor() == 0
+            } catch (e: Exception) {
+                deleted = false
+            }
+        }
+        if (deleted) {
+            stats.deletedFolders++
+            onLog(LogEntry.Success("Removed: $path", path, isDryRun = false))
+        } else {
+            onLog(LogEntry.Error("Failed to remove empty directory: $path"))
+        }
+        return deleted
     }
 
     // Recursive Deleter Engine for Storage Access Framework File Documents
+    // Returns true when the directory was removed (or would be removed in preview mode).
     private fun cleanDocumentTreeRecursive(
         context: Context,
         dir: DocumentFile,
@@ -881,22 +897,23 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
         cleanAndroidFolder: Boolean,
         stats: MutableStats,
         onLog: (LogEntry) -> Unit,
-        isCancelled: () -> Boolean
-    ) {
-        if (isCancelled()) return
-        if (!dir.exists() || !dir.isDirectory) return
+        isCancelled: () -> Boolean,
+        isRoot: Boolean = true
+    ): Boolean {
+        if (isCancelled()) return false
+        if (!dir.exists() || !dir.isDirectory) return false
 
         val dirName = dir.name ?: ""
         val isHiddenDir = dirName.startsWith(".")
 
         // Safety: Skip standard Android system files directories
         if (!cleanAndroidFolder && dirName.equals("Android", ignoreCase = true)) {
-            return
+            return false
         }
 
         if (isHiddenDir && !deleteHidden) {
             onLog(LogEntry.ScanProgress("No-Touch (Hidden): $dirName"))
-            return
+            return false
         }
 
         val fullPath = try {
@@ -908,11 +925,11 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
         stats.scannedFolders++
         onLog(LogEntry.ScanProgress(fullPath))
 
-        val children = dir.listFiles()
-        for (child in children) {
-            if (isCancelled()) return
+        val removedChildren = HashSet<String>()
+        for (child in dir.listFiles()) {
+            if (isCancelled()) return false
             if (child.isDirectory) {
-                cleanDocumentTreeRecursive(
+                val removed = cleanDocumentTreeRecursive(
                     context,
                     child,
                     deleteHidden,
@@ -922,75 +939,61 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
                     cleanAndroidFolder,
                     stats,
                     onLog,
-                    isCancelled
+                    isCancelled,
+                    isRoot = false
                 )
+                if (removed) removedChildren.add(child.uri.toString())
             }
         }
 
-        val remainingChildren = dir.listFiles()
-        var isCurrentlyEmpty = remainingChildren.isEmpty()
+        // The selected folder itself is never deleted
+        if (isRoot) return false
+
         val filesToDelete = mutableListOf<DocumentFile>()
-
-        if (!isCurrentlyEmpty) {
-            var canEmpty = true
-            for (child in remainingChildren) {
-                if (child.isDirectory) {
-                    canEmpty = false
-                    break
-                } else {
-                    val fileName = child.name ?: ""
-                    val isNoMedia = fileName.equals(".nomedia", ignoreCase = true)
-                    val isHiddenFile = fileName.startsWith(".")
-                    val isEmptyFile = child.length() == 0L
-
-                    val isUseless = (treatNoMediaAsEmpty && isNoMedia) ||
-                            (deleteHidden && isHiddenFile && !isNoMedia) ||
-                            (treatEmptyFilesAsEmpty && isEmptyFile)
-
-                    if (isUseless) {
-                        filesToDelete.add(child)
-                    } else {
-                        canEmpty = false
-                        break
-                    }
-                }
+        for (child in dir.listFiles()) {
+            if (child.isDirectory) {
+                if (child.uri.toString() in removedChildren) continue
+                return false
             }
-            if (canEmpty) {
-                isCurrentlyEmpty = true
-            }
+            val fileName = child.name ?: ""
+            val isNoMedia = fileName.equals(".nomedia", ignoreCase = true)
+            val isHiddenFile = fileName.startsWith(".")
+            val isEmptyFile = child.length() == 0L
+
+            val isUseless = (treatNoMediaAsEmpty && isNoMedia) ||
+                    (deleteHidden && isHiddenFile && !isNoMedia) ||
+                    (treatEmptyFilesAsEmpty && isEmptyFile)
+
+            if (isUseless) filesToDelete.add(child) else return false
         }
 
-        if (isCurrentlyEmpty) {
-            val isSystemRoot = dirName.equals("Android", ignoreCase = true) ||
-                    fullPath.replace("\\", "/").trimEnd('/').let { p ->
-                        p.endsWith("/Android", ignoreCase = true) ||
-                        p.endsWith("/Android/data", ignoreCase = true) ||
-                        p.endsWith("/Android/obb", ignoreCase = true) ||
-                        p.endsWith("/Android/media", ignoreCase = true)
-                    }
-            if (isSystemRoot) {
-                return
+        val normalizedPath = fullPath.replace("\\", "/").trimEnd('/')
+        val isSystemRoot = dirName.equals("Android", ignoreCase = true) ||
+                normalizedPath.endsWith("/Android", ignoreCase = true) ||
+                normalizedPath.endsWith("/Android/data", ignoreCase = true) ||
+                normalizedPath.endsWith("/Android/obb", ignoreCase = true) ||
+                normalizedPath.endsWith("/Android/media", ignoreCase = true)
+        if (isSystemRoot) return false
+
+        if (dryRun) {
+            stats.deletedFolders++
+            onLog(LogEntry.Success(fullPath, dir.uri.toString(), isDryRun = true))
+            return true
+        }
+
+        for (file in filesToDelete) {
+            if (!file.delete()) {
+                onLog(LogEntry.Error("Unable to clean file inside document: ${file.name}"))
+                return false
             }
-            if (dryRun) {
-                stats.deletedFolders++
-                onLog(LogEntry.Success(fullPath, dir.uri.toString(), isDryRun = true))
-            } else {
-                var fileCleanupSuccess = true
-                for (file in filesToDelete) {
-                    if (!file.delete()) {
-                        fileCleanupSuccess = false
-                        onLog(LogEntry.Error("Unable to clean file inside document: ${file.name}"))
-                    }
-                }
-                if (fileCleanupSuccess) {
-                    if (dir.delete()) {
-                        stats.deletedFolders++
-                        onLog(LogEntry.Success("Removed: $fullPath", dir.uri.toString(), isDryRun = false))
-                    } else {
-                        onLog(LogEntry.Error("Failed to remove document directory: $fullPath"))
-                    }
-                }
-            }
+        }
+        return if (dir.delete()) {
+            stats.deletedFolders++
+            onLog(LogEntry.Success("Removed: $fullPath", dir.uri.toString(), isDryRun = false))
+            true
+        } else {
+            onLog(LogEntry.Error("Failed to remove document directory: $fullPath"))
+            false
         }
     }
 
@@ -1024,7 +1027,7 @@ class FolderDeleterViewModel(application: Application) : AndroidViewModel(applic
         if (bytes <= 0) return "0 B"
         val units = arrayOf("B", "KB", "MB", "GB", "TB")
         val digitGroups = (Math.log10(bytes.toDouble()) / Math.log10(1024.0)).toInt()
-        return String.format("%.2f %s", bytes / Math.pow(1024.0, digitGroups.toDouble()), units[digitGroups])
+        return String.format(Locale.US, "%.2f %s", bytes / Math.pow(1024.0, digitGroups.toDouble()), units[digitGroups])
     }
 }
 
@@ -1105,9 +1108,8 @@ fun FolderDeleterDashboard(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
-            viewModel.addInfoLog("Folder access acquired via system dialog.")
-            viewModel.addInfoLog("Tip: Select directory or use direct internal option.")
             viewModel.startDocumentTreeScan(context, uri)
+            viewModel.addInfoLog("Folder access acquired via system dialog.")
         } else {
             viewModel.addInfoLog("Folder picker selection cancelled.")
             activeTarget = null
@@ -1119,6 +1121,14 @@ fun FolderDeleterDashboard(
         contract = ActivityResultContracts.OpenDocumentTree()
     ) { uri: Uri? ->
         if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                )
+            } catch (e: Exception) {
+                // permission may not be persistable on this provider
+            }
             viewModel.addInfoLog("Custom external storage path selected: ${uri.lastPathSegment}")
             viewModel.updateSettings { it.copy(externalStorageUri = uri.toString()) }
         } else {
@@ -1137,6 +1147,23 @@ fun FolderDeleterDashboard(
         } else {
             viewModel.addInfoLog("Permission was not granted.")
         }
+    }
+
+    val legacyPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestMultiplePermissions()
+    ) { _ ->
+        val hasPermissionNow = checkHasTotalAccess()
+        isPermissionGranted = hasPermissionNow
+        viewModel.addInfoLog(if (hasPermissionNow) "Storage permission granted." else "Permission was not granted.")
+    }
+
+    DisposableEffect(context) {
+        val lifecycle = (context as? ComponentActivity)?.lifecycle
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) isPermissionGranted = checkHasTotalAccess()
+        }
+        lifecycle?.addObserver(observer)
+        onDispose { lifecycle?.removeObserver(observer) }
     }
 
     val animatedBgBase by animateColorAsState(targetValue = accent.bgBaseColor, animationSpec = tween(350), label = "bgBase")
@@ -1224,7 +1251,7 @@ fun FolderDeleterDashboard(
                                     color = Color(0xFF12172B)
                                 )
                                 Text(
-                                    text = "STORAGE · RECLAIM",
+                                    text = "FIND & REMOVE EMPTY FOLDERS",
                                     fontSize = 11.sp,
                                     fontWeight = FontWeight.SemiBold,
                                     color = Color(0xFF9CA3B8),
@@ -1334,8 +1361,8 @@ fun FolderDeleterDashboard(
                                         activeTarget = "SD_CARD"
                                         val sdRoot = viewModel.findSdCardRoot(context)
                                         if (sdRoot != null) {
-                                            viewModel.addInfoLog("Physical external SD Card detected at: ${sdRoot.absolutePath}")
                                             viewModel.startDirectFileScan(sdRoot)
+                                            viewModel.addInfoLog("Physical external SD Card detected at: ${sdRoot.absolutePath}")
                                         } else {
                                             viewModel.addInfoLog("No mounted SD card found. Opening folder selector...")
                                             safLauncher.launch(null)
@@ -1357,13 +1384,13 @@ fun FolderDeleterDashboard(
                                     accent = accent,
                                     testTag = "clean_custom_storage_button",
                                     onClick = {
-                                        if (settings.externalStorageUri.isNotEmpty()) {
-                                            try {
-                                                activeTarget = "CUSTOM"
-                                                viewModel.startDocumentTreeScan(context, Uri.parse(settings.externalStorageUri))
-                                            } catch (e: Exception) {
-                                                externalStoragePickerLauncher.launch(null)
-                                            }
+                                        val customUri = if (settings.externalStorageUri.isNotEmpty()) Uri.parse(settings.externalStorageUri) else null
+                                        val hasAccess = customUri != null && context.contentResolver.persistedUriPermissions.any {
+                                            it.uri == customUri && it.isReadPermission && it.isWritePermission
+                                        }
+                                        if (customUri != null && hasAccess) {
+                                            activeTarget = "CUSTOM"
+                                            viewModel.startDocumentTreeScan(context, customUri)
                                         } else {
                                             externalStoragePickerLauncher.launch(null)
                                         }
@@ -1523,6 +1550,13 @@ fun FolderDeleterDashboard(
                                     val intent = Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION)
                                     allFilesSettingsLauncher.launch(intent)
                                 }
+                            } else {
+                                legacyPermissionLauncher.launch(
+                                    arrayOf(
+                                        Manifest.permission.READ_EXTERNAL_STORAGE,
+                                        Manifest.permission.WRITE_EXTERNAL_STORAGE
+                                    )
+                                )
                             }
                         },
                         colors = ButtonDefaults.buttonColors(containerColor = accent.primary),
@@ -1876,7 +1910,7 @@ fun ProgressCard(
 
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         Text(
-                            text = String.format("%.2fs", screenState.durationMs / 1000.0),
+                            text = String.format(Locale.US, "%.2fs", screenState.durationMs / 1000.0),
                             fontWeight = FontWeight.Bold,
                             fontSize = 19.sp,
                             color = Color(0xFF1F2A63)
@@ -2005,7 +2039,7 @@ fun LiveLogCard(
             } else {
                 val listState = rememberLazyListState()
 
-                LaunchedEffect(logs.size) {
+                LaunchedEffect(logs.lastOrNull()) {
                     if (logs.isNotEmpty()) {
                         listState.animateScrollToItem(logs.size - 1)
                     }
